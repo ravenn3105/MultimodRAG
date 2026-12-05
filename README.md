@@ -2,6 +2,8 @@
 
 Enhanced Streamlit application for Retrieval-Augmented Generation (RAG) that indexes text and images, preserves document structure through hierarchical chunking, and enforces client-side rate limiting for Cohere embeddings.
 
+**Results** (30 questions on the BERT paper): the evidence for 29 of 30 questions is found in the top 5 sources, adding Cohere Rerank raises Hit@1 from 87% to 97%, and 97% of answers are graded correct. [Details](#results)
+
 ## Features
 
 - **Multimodal Retrieval**: Index text and image content from PDFs.
@@ -80,6 +82,36 @@ streamlit run enhanced_app.py
 5. **Monitor Quota**  
 - Check remaining Cohere API calls in the header or sidebar.  
 - The app will auto-throttle when nearing the limit.
+
+## Evaluation
+
+`evaluate.py` measures how well retrieval and answers work on the documents you have indexed, comparing vector search with and without Cohere Rerank, in Standard and Hierarchical mode.
+
+```
+python evaluate.py generate --n 30   # draft questions from indexed passages (Gemini)
+python evaluate.py run               # retrieval metrics -> eval/report.md
+python evaluate.py run --answers     # also generate and grade answers (Gemini)
+```
+
+- Questions are stored in `eval/questions.jsonl` with a reference answer and an evidence quote copied from the document. Generated questions are a draft: review them and add your own.
+- A retrieved source is a hit if it contains the evidence quote, so results stay comparable when chunking changes. The report gives Hit@1/3/5, MRR, context size and, with `--answers`, answer correctness and whether the answer cites the evidence.
+- API results are cached in `eval/cache/`: a first run with N questions costs about N query embeddings and N reranks; re-runs cost nothing, and a run stopped by the Cohere quota resumes where it left off.
+
+### Results
+
+30 questions about the BERT paper (`bert.pdf`, 16 pages, 143 indexed text chunks and page images), top 5 sources, `embed-v4.0` embeddings, `rerank-v3.5` reranking, answers graded by Gemini. 
+
+| Configuration | Hit@1 | Hit@5 | MRR | Avg context (chars) | Answers correct |
+|---|---|---|---|---|---|
+| Vector search, standard | 87% | 97% | 0.91 | 5,502 | 97% |
+| Vector search, hierarchical | 87% | 97% | 0.92 | 10,445 | 97% |
+| **Vector + rerank, standard** | **97%** | **97%** | **0.97** | 7,609 | 97% |
+| Vector + rerank, hierarchical | 97% | 97% | 0.97 | 10,994 | 97% |
+
+- **Reranking puts the right passage first more often**: Hit@1 goes from 87% to 97% and MRR from 0.91 to 0.97, for one extra Cohere call per question.
+- **Hierarchical mode roughly doubles the text sent to the model** with no gain on these single-fact questions.
+- **Answers are equally good in every configuration**: the evidence is in the top 5 for 29 of 30 questions and the model reads all five, so the configurations differ mainly in cost.
+- **The one miss is an ambiguous question** ("How many epochs was the model fine-tuned for?"): the paper uses 2 or 3 epochs depending on the task.
 
 ## Customization
 

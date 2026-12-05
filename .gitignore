@@ -5,6 +5,9 @@ config.py
 # Persisted FAISS index, metadata and page images
 data/
 
+# Evaluation API cache (questions and report are worth committing)
+eval/
+
 # Python
 __pycache__/
 *.py[cod]

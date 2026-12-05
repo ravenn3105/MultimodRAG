@@ -158,14 +158,18 @@ class HierarchicalChunker:
         # A line (digits ignored) at the top/bottom of at least half the pages, and of
         # three or more, is a running header/footer such as "ACME Annual Report 2023".
         edge_pages = defaultdict(set)
+        edge_variants = defaultdict(set)
         for num, lines in page_lines:
             non_blank = [line for line in lines if line]
             for line in non_blank[:EDGE_LINES] + non_blank[-EDGE_LINES:]:
-                edge_pages[self._line_key(line)].add(num)
+                key = self._line_key(line)
+                edge_pages[key].add(num)
+                edge_variants[key].add(line)
         content_pages = sum(1 for _, lines in page_lines if any(lines))
         running = {
             key for key, nums in edge_pages.items()
             if len(nums) >= 3 and len(nums) >= content_pages / 2
+            and self._is_running_header(edge_variants[key])
         }
 
         cleaned = []
@@ -180,6 +184,23 @@ class HierarchicalChunker:
     @staticmethod
     def _line_key(line: str) -> str:
         return re.sub(r'\d+', '#', line.lower())
+
+    @staticmethod
+    def _is_running_header(variants: set) -> bool:
+        """Whether lines sharing a digit-free key (seen on many page edges) are a running header.
+
+        Identical text ("ACME Annual Report") always is. Text whose numbers change
+        ("Annual Report | 7") is only if short and not heading-like, so headings that
+        start each page ("1. Intro", "2. Results") and body lines are kept.
+        """
+        if len(variants) == 1:
+            return True
+        return all(
+            len(line.split()) <= 8
+            and not _NUMBERED_HEADING_RE.match(line)
+            and not _MARKDOWN_HEADING_RE.match(line)
+            for line in variants
+        )
 
     def _match_heading(self, line: str,
                        numbering: Optional[Tuple[int, ...]]) -> Optional[Tuple[str, int, Optional[Tuple[int, ...]]]]:

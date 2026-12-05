@@ -4,14 +4,23 @@
 import numpy as np
 import io
 import base64
+import time
 from PIL import Image
 import config
 from config import COHERE_API_KEY
 import cohere
-from rate_limiter import RateLimiter, cohere_rate_limiter
+from rate_limiter import QuotaExceededError, RateLimiter, cohere_rate_limiter
 
 # Constants
 MAX_PIXELS = 1568 * 1568  # Cohere image size limit
+EMBED_MODEL = "embed-v4.0"
+MAX_TEXTS_PER_CALL = 96  # Cohere limit per embed request
+MAX_IMAGES_PER_CALL = 96
+# Cohere allows 20MB of images per request; leave headroom for the rest of the payload
+MAX_IMAGE_BYTES_PER_CALL = 18 * 1024 * 1024
+# On a per-minute 429, wait this long and retry (up to RATE_LIMIT_RETRIES times)
+RATE_LIMIT_RETRY_SECONDS = 30
+RATE_LIMIT_RETRIES = 2
 # Override with COHERE_RERANK_MODEL in config.py (e.g. a newer rerank model)
 RERANK_MODEL = getattr(config, "COHERE_RERANK_MODEL", "rerank-v3.5")
 
@@ -22,18 +31,24 @@ co_client = cohere.ClientV2(api_key=COHERE_API_KEY)
 cohere_rerank_limiter = RateLimiter(max_calls=10, period=60.0)
 
 
-def rerank_texts(query, texts, top_n):
+def rerank_texts(query, texts, top_n, wait=False):
     """
     Order texts by relevance to the query with Cohere Rerank.
 
+    Args:
+        wait: False (the app): never block; return None when the per-minute limit
+            is reached or the call fails, so the caller keeps vector-search order.
+            True (evaluation): wait for the rate limiter and raise on failure, so
+            results are never silently un-reranked.
+
     Returns:
-        [(index into texts, relevance score)], best first; or None if the rerank
-        quota is used up or the call fails, so callers can keep vector-search order
-        instead of waiting.
+        [(index into texts, relevance score)], best first; or None (wait=False only).
     """
     if not texts:
         return []
-    if not cohere_rerank_limiter.try_acquire():
+    if wait:
+        cohere_rerank_limiter.acquire()
+    elif not cohere_rerank_limiter.try_acquire():
         print("Rerank limit reached; using vector-search order")
         return None
     try:
@@ -45,6 +60,10 @@ def rerank_texts(query, texts, top_n):
         )
         return [(result.index, result.relevance_score) for result in response.results]
     except Exception as e:
+        if wait:
+            if _is_monthly_quota_error(e):
+                raise QuotaExceededError(QUOTA_MESSAGE) from e
+            raise
         print(f"Rerank error: {e}")
         return None
 
@@ -67,103 +86,105 @@ def base64_from_image(pil_image):
         img_bytes = buffer.getvalue()
         return f"data:image/{img_format.lower()};base64," + base64.b64encode(img_bytes).decode("utf-8")
 
-def get_document_embedding(content, content_type="text"):
+QUOTA_MESSAGE = (
+    "Cohere API quota used up: trial keys are limited to 1,000 API calls per month. "
+    "Wait for the monthly reset, or use a production key "
+    "(https://dashboard.cohere.com/api-keys)."
+)
+
+
+def _is_monthly_quota_error(error):
+    text = str(error).lower()
+    return "429" in text and "month" in text
+
+
+def _is_rate_limit_error(error):
+    return getattr(error, "status_code", None) == 429 or "status_code: 429" in str(error)
+
+
+def _embed_call(**kwargs):
     """
-    Embed document (text or image) with rate limiting
+    One rate-limited embed request; returns the list of float vectors.
+
+    Retries per-minute 429s after a pause. Raises QuotaExceededError on the monthly
+    cap (retrying would only waste time) and re-raises any other error.
     """
-    # Apply rate limiting before making API call
-    cohere_rate_limiter.acquire()
-    
-    try:
-        if content_type == "text":
-            response = co_client.embed(
-                model="embed-v4.0",
-                input_type="search_document",
-                embedding_types=["float"],
-                texts=[content],
-            )
-            return np.array(response.embeddings.float[0])
-        else:
-            api_input_document = {
-                "content": [
-                    {"type": "image", "image": base64_from_image(content)},
-                ]
-            }
-            response = co_client.embed(
-                model="embed-v4.0",
-                input_type="search_document",
-                embedding_types=["float"],
-                inputs=[api_input_document],
-            )
-            return np.array(response.embeddings.float[0])
-    
-    except Exception as e:
-        print(f"Embedding error: {e}")
-        return None
+    for attempt in range(RATE_LIMIT_RETRIES + 1):
+        cohere_rate_limiter.acquire()
+        try:
+            response = co_client.embed(model=EMBED_MODEL, embedding_types=["float"], **kwargs)
+            return [np.array(vector) for vector in response.embeddings.float]
+        except Exception as e:
+            if _is_monthly_quota_error(e):
+                raise QuotaExceededError(QUOTA_MESSAGE) from e
+            if _is_rate_limit_error(e) and attempt < RATE_LIMIT_RETRIES:
+                print(f"Cohere rate limit hit; retrying in {RATE_LIMIT_RETRY_SECONDS}s")
+                time.sleep(RATE_LIMIT_RETRY_SECONDS)
+                continue
+            raise
+
+
+def embed_texts(texts, input_type="search_document"):
+    """
+    Embed texts, up to MAX_TEXTS_PER_CALL per API call.
+
+    Returns one vector per text, in order. Raises QuotaExceededError or the API
+    error instead of returning partial results.
+    """
+    vectors = []
+    for start in range(0, len(texts), MAX_TEXTS_PER_CALL):
+        batch = list(texts[start:start + MAX_TEXTS_PER_CALL])
+        batch_vectors = _embed_call(input_type=input_type, texts=batch)
+        if len(batch_vectors) != len(batch):
+            raise RuntimeError(f"Cohere returned {len(batch_vectors)} embeddings for {len(batch)} texts")
+        vectors.extend(batch_vectors)
+    return vectors
+
+
+def _image_batches(encoded_images):
+    """Group base64 images so each request stays under the size and count limits."""
+    batch, batch_bytes = [], 0
+    for image in encoded_images:
+        if batch and (batch_bytes + len(image) > MAX_IMAGE_BYTES_PER_CALL
+                      or len(batch) == MAX_IMAGES_PER_CALL):
+            yield batch
+            batch, batch_bytes = [], 0
+        batch.append(image)
+        batch_bytes += len(image)
+    if batch:
+        yield batch
+
+
+def embed_images(images):
+    """
+    Embed PIL images (e.g. PDF pages), as many per API call as the size limit allows.
+
+    Returns one vector per image, in order. Raises like embed_texts.
+    """
+    vectors = []
+    for batch in _image_batches([base64_from_image(image) for image in images]):
+        inputs = [{"content": [{"type": "image", "image": image}]} for image in batch]
+        batch_vectors = _embed_call(input_type="search_document", inputs=inputs)
+        if len(batch_vectors) != len(batch):
+            raise RuntimeError(f"Cohere returned {len(batch_vectors)} embeddings for {len(batch)} images")
+        vectors.extend(batch_vectors)
+    return vectors
+
 
 def get_query_embedding(query):
     """
-    Embed search query with rate limiting
+    Embed a search query.
+
+    Returns None if the call fails, but raises QuotaExceededError so the app can
+    say the quota is used up instead of "no results".
     """
-    # Apply rate limiting before making API call
-    cohere_rate_limiter.acquire()
-    
     try:
-        response = co_client.embed(
-            model="embed-v4.0",
-            input_type="search_query",
-            embedding_types=["float"],
-            texts=[query],
-        )
-        return np.array(response.embeddings.float[0])
-    
+        return embed_texts([query], input_type="search_query")[0]
+    except QuotaExceededError:
+        raise
     except Exception as e:
         print(f"Query embedding error: {e}")
         return None
-
-# Batch embedding function for better efficiency
-def get_batch_embeddings(texts, content_type="text", batch_size=10):
-    """
-    Get embeddings for multiple texts in batches with rate limiting
-    
-    Args:
-        texts: List of text strings to embed
-        content_type: Type of content ("text" only for batch)
-        batch_size: Number of texts to process in each batch
-    
-    Returns:
-        List of numpy arrays (embeddings)
-    """
-    if content_type != "text":
-        raise ValueError("Batch embeddings only supported for text content")
-    
-    embeddings = []
-    
-    for i in range(0, len(texts), batch_size):
-        batch = texts[i:i + batch_size]
-        
-        # Apply rate limiting before batch API call
-        cohere_rate_limiter.acquire()
-        
-        try:
-            response = co_client.embed(
-                model="embed-v4.0",
-                input_type="search_document",
-                embedding_types=["float"],
-                texts=batch,
-            )
-            
-            batch_embeddings = [np.array(emb) for emb in response.embeddings.float]
-            embeddings.extend(batch_embeddings)
-            
-            print(f"✅ Processed batch {i//batch_size + 1}/{(len(texts) + batch_size - 1)//batch_size}")
-            
-        except Exception as e:
-            print(f"Batch embedding error: {e}")
-            # Add None for failed embeddings
-            embeddings.extend([None] * len(batch))
-    
-    return embeddings
 
 def get_rate_limiter_stats():
     """Get current rate limiter statistics"""

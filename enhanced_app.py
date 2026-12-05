@@ -8,7 +8,8 @@ import os
 
 # Import enhanced modules with rate limiting
 from embedding_rate_limit import (
-    get_document_embedding,
+    embed_images,
+    embed_texts,
     get_query_embedding,
     get_rate_limiter_stats,
     rerank_texts,
@@ -19,6 +20,7 @@ from enhanced_documents_utils import (
     process_documents_hierarchically,
     page_image_path,
 )
+from rate_limiter import QuotaExceededError
 from retrieval import retrieve, cited_numbers
 from search import answer_with_citations
 
@@ -111,50 +113,60 @@ with tab1:
             # Use enhanced hierarchical processing with rate limiting
             status_text.text("Using hierarchical chunking with rate limiting for API calls...")
             
+            def show_progress(done, total, message):
+                progress_bar.progress(done / total if total else 1.0)
+                status_text.text(message)
+
             try:
-                new_embeddings, hierarchical_chunks, enhanced_docs_info = process_documents_hierarchically(
-                    uploaded_files, get_document_embedding
+                result = process_documents_hierarchically(
+                    uploaded_files,
+                    embed_texts,
+                    embed_images,
+                    existing_docs_info=st.session_state.docs_info,
+                    progress=show_progress,
                 )
-                
-                # Save with hierarchical relationships
-                if new_embeddings:
+
+                # Save the files that were fully embedded, even if a later one failed
+                if result.embeddings:
                     save_hierarchical_embeddings_and_info(
-                        new_embeddings, 
-                        hierarchical_chunks, 
-                        enhanced_docs_info
+                        result.embeddings,
+                        result.chunks,
+                        result.docs_info
                     )
-                    
+
                     # Update session state
                     index, docs_info, relationships = load_embeddings_and_info()
                     st.session_state.faiss_index = index
                     st.session_state.docs_info = docs_info
                     st.session_state.chunk_relationships = relationships
-                    
-                    st.success(f"✅ Processed {total_files} documents with hierarchical chunking!")
-                    
+
+                if result.indexed:
+                    st.success(f"✅ Indexed {len(result.indexed)} file(s): {', '.join(result.indexed)}")
+                for name, reason in result.skipped:
+                    st.info(f"⏭️ Skipped {name}: {reason}")
+                for name, error in result.failed:
+                    if not result.stopped or error != result.stopped:
+                        st.error(f"❌ {name} was not indexed: {error}")
+                if result.stopped:
+                    st.error(f"🛑 Indexing stopped: {result.stopped}")
+
+                if result.chunks:
                     # Show chunking statistics
                     level_counts = {}
-                    for chunk in hierarchical_chunks:
-                        level = chunk.level
-                        level_counts[level] = level_counts.get(level, 0) + 1
-                    
-                    st.info(f"Created {len(hierarchical_chunks)} hierarchical chunks across {len(level_counts)} levels")
-                    
+                    for chunk in result.chunks:
+                        level_counts[chunk.level] = level_counts.get(chunk.level, 0) + 1
+
+                    st.info(f"Created {len(result.chunks)} hierarchical chunks across {len(level_counts)} levels")
+
                     # Display level distribution
-                    if level_counts:
-                        df_levels = pd.DataFrame(
-                            list(level_counts.items()), 
-                            columns=['Level', 'Count']
-                        )
-                        st.bar_chart(df_levels.set_index('Level'))
-                        
-                else:
-                    st.warning("No embeddings were created. Check your documents and API quota.")
-                    
+                    df_levels = pd.DataFrame(
+                        list(level_counts.items()),
+                        columns=['Level', 'Count']
+                    )
+                    st.bar_chart(df_levels.set_index('Level'))
+
             except Exception as e:
                 st.error(f"Error during processing: {e}")
-                if "429" in str(e) or "rate limit" in str(e).lower():
-                    st.info("💡 This appears to be a rate limiting issue. The system will automatically wait and retry.")
             
         else:
             # Use original processing method
@@ -202,18 +214,24 @@ with tab2:
         if st.session_state.faiss_index is None:
             st.warning("⚠️ No documents indexed yet. Please upload and process documents first.")
         else:
+            quota_error = None
             with st.spinner("🔍 Searching and reranking..."):
-                sources = retrieve(
-                    query,
-                    st.session_state.faiss_index,
-                    st.session_state.docs_info,
-                    get_query_embedding,
-                    rerank_texts,
-                    mode=search_mode.lower(),
-                    top_k=5,
-                )
+                try:
+                    sources = retrieve(
+                        query,
+                        st.session_state.faiss_index,
+                        st.session_state.docs_info,
+                        get_query_embedding,
+                        rerank_texts,
+                        mode=search_mode.lower(),
+                        top_k=5,
+                    )
+                except QuotaExceededError as e:
+                    sources, quota_error = [], str(e)
             
-            if not sources:
+            if quota_error:
+                st.error(f"🛑 {quota_error}")
+            elif not sources:
                 st.warning("🔍 No relevant results found. Try rephrasing your query.")
             else:
                 with st.spinner("🧠 Generating answer..."):

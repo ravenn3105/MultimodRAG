@@ -5,6 +5,15 @@ import time
 import threading
 from typing import Optional
 
+
+class QuotaExceededError(Exception):
+    """The API key's quota is used up (e.g. a Cohere trial key's monthly cap).
+
+    Unlike a per-minute rate limit, waiting a few seconds won't help, so callers
+    should stop making calls and tell the user.
+    """
+
+
 class RateLimiter:
     """
     Token bucket rate limiter for API calls
