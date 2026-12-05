@@ -38,6 +38,7 @@ pip install -r requirements.txt
 COHERE_API_KEY = "your-cohere-api-key"
 GEMINI_API_KEY = "your-gemini-api-key"
 GEMINI_MODEL = "gemini-pro"
+COHERE_RERANK_MODEL = "rerank-v3.5"  # optional; any Cohere rerank model
 
 
 ## Project Structure

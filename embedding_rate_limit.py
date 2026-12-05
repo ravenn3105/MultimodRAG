@@ -5,15 +5,48 @@ import numpy as np
 import io
 import base64
 from PIL import Image
+import config
 from config import COHERE_API_KEY
 import cohere
-from rate_limiter import cohere_rate_limiter
+from rate_limiter import RateLimiter, cohere_rate_limiter
 
 # Constants
 MAX_PIXELS = 1568 * 1568  # Cohere image size limit
+# Override with COHERE_RERANK_MODEL in config.py (e.g. a newer rerank model)
+RERANK_MODEL = getattr(config, "COHERE_RERANK_MODEL", "rerank-v3.5")
 
 # Initialize Cohere client
 co_client = cohere.ClientV2(api_key=COHERE_API_KEY)
+
+# Trial keys allow 10 rerank requests per minute, separately from embeddings
+cohere_rerank_limiter = RateLimiter(max_calls=10, period=60.0)
+
+
+def rerank_texts(query, texts, top_n):
+    """
+    Order texts by relevance to the query with Cohere Rerank.
+
+    Returns:
+        [(index into texts, relevance score)], best first; or None if the rerank
+        quota is used up or the call fails, so callers can keep vector-search order
+        instead of waiting.
+    """
+    if not texts:
+        return []
+    if not cohere_rerank_limiter.try_acquire():
+        print("Rerank limit reached; using vector-search order")
+        return None
+    try:
+        response = co_client.rerank(
+            model=RERANK_MODEL,
+            query=query,
+            documents=texts,
+            top_n=min(top_n, len(texts)),
+        )
+        return [(result.index, result.relevance_score) for result in response.results]
+    except Exception as e:
+        print(f"Rerank error: {e}")
+        return None
 
 def resize_image(pil_image):
     """Resize image if too large for embedding API"""

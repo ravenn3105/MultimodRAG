@@ -52,7 +52,21 @@ class RateLimiter:
             
             # Record this call
             self.calls.append(current_time)
-    
+
+    def try_acquire(self) -> bool:
+        """
+        Take a call slot if one is free right now, without waiting.
+        Returns False when the limit is reached (no slot is taken).
+        """
+        with self.lock:
+            current_time = time.time()
+            self.calls = [call_time for call_time in self.calls
+                          if call_time > current_time - self.period]
+            if len(self.calls) >= self.max_calls:
+                return False
+            self.calls.append(current_time)
+            return True
+
     def get_stats(self) -> dict:
         """Get current rate limiter statistics"""
         with self.lock:

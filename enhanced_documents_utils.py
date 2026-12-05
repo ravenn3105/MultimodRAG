@@ -8,8 +8,7 @@ import pdf2image
 import pickle
 import numpy as np
 import faiss
-from typing import List, Dict, Any
-from hierarchical_chunker import HierarchicalChunker, HierarchicalChunk, HierarchicalSearcher
+from hierarchical_chunker import HierarchicalChunker
 
 DATA_DIR = "data"
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -228,7 +227,8 @@ def process_documents_hierarchically(uploaded_files, get_document_embedding_func
                         "content_type": "image"
                     })
                     
-                    path = save_image_preview(img, f"{page_id}.png")
+                    path = page_image_path(uploaded_file.name, page_num)
+                    img.save(path)
                     enhanced_docs_info.append({
                         "doc_id": page_id,
                         "source": uploaded_file.name,
@@ -243,100 +243,6 @@ def process_documents_hierarchically(uploaded_files, get_document_embedding_func
     
     return new_embeddings, all_hierarchical_chunks, enhanced_docs_info
 
-# Utility functions for hierarchical search
-def build_hierarchical_searcher(docs_info: List[Dict]):
-    """Build a HierarchicalSearcher over every hierarchical chunk in docs_info, or None if there are none."""
-    chunks = [
-        HierarchicalChunk(
-            id=doc['doc_id'],
-            content=doc['content'],
-            level=doc.get('level', 0),
-            parent_id=doc.get('parent_id'),
-            children_ids=doc.get('children_ids', []),
-            metadata=doc.get('metadata', {}),
-            start_page=doc.get('start_page'),
-        )
-        for doc in docs_info
-        if doc.get('content_type') == 'hierarchical_text'
-    ]
-    return HierarchicalSearcher(chunks) if chunks else None
-
-def get_chunk_context(doc_id: str, docs_info: List[Dict], relationships: Dict) -> Dict[str, Any]:
-    """Get hierarchical context for a chunk"""
-    
-    # Find the chunk info
-    chunk_info = next((doc for doc in docs_info if doc['doc_id'] == doc_id), None)
-    if not chunk_info:
-        return {}
-    
-    context = {
-        'current': chunk_info,
-        'level': chunk_info.get('level', 0),
-        'parent': None,
-        'children': [],
-        'siblings': []
-    }
-    
-    # Get parent context
-    parent_id = chunk_info.get('parent_id')
-    if parent_id:
-        parent_info = next((doc for doc in docs_info if doc['doc_id'] == parent_id), None)
-        if parent_info:
-            context['parent'] = {
-                'title': parent_info.get('metadata', {}).get('title', ''),
-                'content_preview': parent_info.get('preview', ''),
-                'level': parent_info.get('level', 0)
-            }
-    
-    # Get children context
-    children_ids = chunk_info.get('children_ids', [])
-    for child_id in children_ids:
-        child_info = next((doc for doc in docs_info if doc['doc_id'] == child_id), None)
-        if child_info:
-            context['children'].append({
-                'title': child_info.get('metadata', {}).get('title', ''),
-                'content_preview': child_info.get('preview', ''),
-                'level': child_info.get('level', 0)
-            })
-    
-    return context
-
-def find_best_hierarchical_match(query: str, search_results: List[Dict], docs_info: List[Dict], relationships: Dict) -> Dict:
-    """Find the best hierarchical match considering context"""
-    
-    if not search_results:
-        return {}
-    
-    # Score results based on hierarchical relevance
-    scored_results = []
-    
-    for result in search_results:
-        score = result.get('similarity', 0)
-        doc_id = result.get('doc_id', '')
-        
-        # Get hierarchical context
-        context = get_chunk_context(doc_id, docs_info, relationships)
-        
-        # Boost score based on hierarchical features
-        level = context.get('level', 0)
-        
-        # Prefer mid-level chunks (not too high, not too low)
-        if 1 <= level <= 3:
-            score += 0.1
-        
-        # Boost if has meaningful parent context
-        if context.get('parent'):
-            score += 0.05
-        
-        # Boost if has children (comprehensive sections)
-        if context.get('children'):
-            score += 0.05
-        
-        scored_results.append({
-            **result,
-            'adjusted_score': score,
-            'hierarchical_context': context
-        })
-    
-    # Return best scored result
-    return max(scored_results, key=lambda x: x.get('adjusted_score', 0))
+def page_image_path(source: str, page: int) -> str:
+    """Where the rendered image of a PDF page is saved (see process_documents_hierarchically)."""
+    return os.path.join(DATA_DIR, f"{source}_page_{page}.png")
