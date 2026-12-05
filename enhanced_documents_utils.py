@@ -61,54 +61,85 @@ def save_image_preview(image, filename):
     return path
 
 def save_hierarchical_embeddings_and_info(embeddings_data, hierarchical_chunks, docs_info):
-    """Save embeddings with hierarchical relationship information"""
-    
-    # Prepare vectors for FAISS
-    vectors = [item["embedding"].astype("float32") for item in embeddings_data]
-    
-    if vectors:
-        index = faiss.IndexFlatL2(len(vectors[0]))
-        index.add(np.vstack(vectors))
-        faiss.write_index(index, os.path.join(DATA_DIR, "faiss.index"))
-    
-    # Enhanced docs_info with hierarchical metadata
-    enhanced_docs_info = []
-    
-    # Process hierarchical chunks
-    chunk_map = {chunk.id: chunk for chunk in hierarchical_chunks}
-    
-    for i, chunk in enumerate(hierarchical_chunks):
-        if i < len(embeddings_data):  # Ensure we have corresponding embedding
-            doc_info = {
-                "doc_id": chunk.id,
-                "content": chunk.content,
-                "content_type": "hierarchical_text",
-                "level": chunk.level,
-                "parent_id": chunk.parent_id,
-                "children_ids": chunk.children_ids,
-                "metadata": chunk.metadata,
-                "start_page": chunk.start_page,
-                "preview": chunk.content[:200] + "..." if len(chunk.content) > 200 else chunk.content,
-            }
-            enhanced_docs_info.append(doc_info)
-    
-    # Add regular docs_info (for images, etc.)
-    enhanced_docs_info.extend(docs_info)
-    
-    # Save enhanced docs info
+    """Add newly processed documents to the saved index.
+
+    Entries already on disk are kept, except those whose source matches a newly
+    processed file: re-uploading a file replaces its previous entries.
+
+    docs_info[i] must describe embeddings_data[i]: FAISS returns row positions,
+    and search_documents looks up metadata by that same position.
+    """
+    if not embeddings_data:
+        return
+
+    if len(embeddings_data) != len(docs_info):
+        raise ValueError(
+            f"embeddings_data ({len(embeddings_data)}) and docs_info "
+            f"({len(docs_info)}) must have the same length"
+        )
+    for i, (item, info) in enumerate(zip(embeddings_data, docs_info)):
+        if item["doc_id"] != info["doc_id"]:
+            raise ValueError(
+                f"Row {i}: embedding doc_id {item['doc_id']!r} does not match "
+                f"docs_info doc_id {info['doc_id']!r}"
+            )
+
+    new_vectors = np.vstack([item["embedding"] for item in embeddings_data]).astype("float32")
+    new_sources = {info.get("source") for info in docs_info}
+
+    # Keep existing entries, minus those belonging to files being re-indexed
+    old_index, old_docs_info, old_relationships = load_embeddings_and_info()
+    kept_vectors = np.zeros((0, new_vectors.shape[1]), dtype="float32")
+    kept_docs_info = []
+    removed_ids = set()
+
+    if old_index is not None:
+        if old_index.ntotal != len(old_docs_info):
+            raise ValueError(
+                f"Saved index has {old_index.ntotal} vectors but docs_info has "
+                f"{len(old_docs_info)} entries (likely written by an older version). "
+                "Clear all data and re-index your documents."
+            )
+        if old_index.d != new_vectors.shape[1]:
+            raise ValueError(
+                f"Saved index has dimension {old_index.d} but new embeddings have "
+                f"dimension {new_vectors.shape[1]}. Clear all data and re-index."
+            )
+        keep_rows = []
+        for row, info in enumerate(old_docs_info):
+            if info.get("source") in new_sources:
+                removed_ids.add(info["doc_id"])
+            else:
+                keep_rows.append(row)
+        if keep_rows:
+            kept_vectors = old_index.reconstruct_n(0, old_index.ntotal)[keep_rows]
+            kept_docs_info = [old_docs_info[row] for row in keep_rows]
+
+    all_docs_info = kept_docs_info + list(docs_info)
+
+    # Build the FAISS index; row i corresponds to all_docs_info[i]
+    index = faiss.IndexFlatL2(new_vectors.shape[1])
+    index.add(np.vstack([kept_vectors, new_vectors]))
+    faiss.write_index(index, os.path.join(DATA_DIR, "faiss.index"))
+
     with open(os.path.join(DATA_DIR, "docs_info.pkl"), "wb") as f:
-        pickle.dump(enhanced_docs_info, f)
-    
+        pickle.dump(all_docs_info, f)
+
     # Save hierarchical relationships separately for easy access
     chunk_relationships = {
+        chunk_id: rel for chunk_id, rel in old_relationships.items()
+        if chunk_id not in removed_ids
+        and rel.get('metadata', {}).get('source') not in new_sources
+    }
+    chunk_relationships.update({
         chunk.id: {
             'parent_id': chunk.parent_id,
             'children_ids': chunk.children_ids,
             'level': chunk.level,
             'metadata': chunk.metadata
         } for chunk in hierarchical_chunks
-    }
-    
+    })
+
     with open(os.path.join(DATA_DIR, "chunk_relationships.pkl"), "wb") as f:
         pickle.dump(chunk_relationships, f)
 
@@ -171,7 +202,10 @@ def process_documents_hierarchically(uploaded_files, get_document_embedding_func
             
             if not hierarchical_chunks:
                 continue
-            
+
+            for chunk in hierarchical_chunks:
+                chunk.metadata['source'] = uploaded_file.name
+
             # Process text chunks
             for chunk in hierarchical_chunks:
                 if chunk.content.strip():
@@ -228,6 +262,23 @@ def process_documents_hierarchically(uploaded_files, get_document_embedding_func
     return new_embeddings, all_hierarchical_chunks, enhanced_docs_info
 
 # Utility functions for hierarchical search
+def build_hierarchical_searcher(docs_info: List[Dict]):
+    """Build a HierarchicalSearcher over every hierarchical chunk in docs_info, or None if there are none."""
+    chunks = [
+        HierarchicalChunk(
+            id=doc['doc_id'],
+            content=doc['content'],
+            level=doc.get('level', 0),
+            parent_id=doc.get('parent_id'),
+            children_ids=doc.get('children_ids', []),
+            metadata=doc.get('metadata', {}),
+            start_page=doc.get('start_page'),
+        )
+        for doc in docs_info
+        if doc.get('content_type') == 'hierarchical_text'
+    ]
+    return HierarchicalSearcher(chunks) if chunks else None
+
 def get_chunk_context(doc_id: str, docs_info: List[Dict], relationships: Dict) -> Dict[str, Any]:
     """Get hierarchical context for a chunk"""
     

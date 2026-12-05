@@ -18,9 +18,9 @@ from enhanced_documents_utils import (
     save_hierarchical_embeddings_and_info,
     process_documents_hierarchically,
     get_chunk_context,
-    find_best_hierarchical_match
+    find_best_hierarchical_match,
+    build_hierarchical_searcher,
 )
-from hierarchical_chunker import HierarchicalSearcher
 from search import search_documents, answer_with_gemini
 
 # Load session state with hierarchical support
@@ -34,27 +34,7 @@ if 'embedding_buffer' not in st.session_state:
     st.session_state.embedding_buffer = []
 
 if 'hierarchical_searcher' not in st.session_state:
-    # Initialize hierarchical searcher if we have hierarchical chunks
-    hierarchical_chunks = []
-    for doc in st.session_state.docs_info:
-        if doc.get('content_type') == 'hierarchical_text':
-            # Reconstruct hierarchical chunks from docs_info
-            from hierarchical_chunker import HierarchicalChunk
-            chunk = HierarchicalChunk(
-                id=doc['doc_id'],
-                content=doc['content'],
-                level=doc.get('level', 0),
-                parent_id=doc.get('parent_id'),
-                children_ids=doc.get('children_ids', []),
-                metadata=doc.get('metadata', {}),
-                start_page=doc.get('start_page')
-            )
-            hierarchical_chunks.append(chunk)
-    
-    if hierarchical_chunks:
-        st.session_state.hierarchical_searcher = HierarchicalSearcher(hierarchical_chunks)
-    else:
-        st.session_state.hierarchical_searcher = None
+    st.session_state.hierarchical_searcher = build_hierarchical_searcher(st.session_state.docs_info)
 
 st.set_page_config(page_title="Enhanced Multimodal RAG", layout="wide")
 st.title("🚀 Enhanced Multimodal RAG with Hierarchical Chunking")
@@ -153,9 +133,8 @@ with tab1:
                     st.session_state.docs_info = docs_info
                     st.session_state.chunk_relationships = relationships
                     
-                    # Update hierarchical searcher
-                    if hierarchical_chunks:
-                        st.session_state.hierarchical_searcher = HierarchicalSearcher(hierarchical_chunks)
+                    # Update hierarchical searcher over all indexed documents
+                    st.session_state.hierarchical_searcher = build_hierarchical_searcher(docs_info)
                     
                     st.success(f"✅ Processed {total_files} documents with hierarchical chunking!")
                     

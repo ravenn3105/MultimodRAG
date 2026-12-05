@@ -1,0 +1,18 @@
+# API keys
+config.py
+.env
+
+# Persisted FAISS index, metadata and page images
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
