@@ -2,11 +2,9 @@
 # Modified version of your document_utils.py with hierarchical chunking
 
 import os
-import io
 import tempfile
 from PIL import Image
 import pdf2image
-import PyPDF2
 import pickle
 import numpy as np
 import faiss
@@ -27,32 +25,18 @@ def pdf_to_images(pdf_file):
     return images
 
 def extract_text_hierarchically(pdf_file):
-    """Enhanced text extraction with hierarchical structure"""
+    """Extract hierarchical chunks from a PDF.
+
+    Returns (chunks, structure); ([], {}) if the PDF has no extractable text
+    (e.g. a scan) or extraction fails, so the caller can still index its images.
+    """
     try:
-        # Initialize hierarchical chunker
         chunker = HierarchicalChunker()
-        
-        # Extract structured content
         structure = chunker.extract_pdf_structure(pdf_file)
-        
-        # Create hierarchical chunks
-        hierarchical_chunks = chunker.chunk_hierarchically(structure)
-        
-        return hierarchical_chunks, structure
-        
+        return chunker.chunk_hierarchically(structure), structure
     except Exception as e:
         print(f"Hierarchical text extraction error: {e}")
-        # Fallback to original method
-        return extract_text_from_pdf_fallback(pdf_file), {}
-
-def extract_text_from_pdf_fallback(pdf_file):
-    """Original text extraction as fallback"""
-    try:
-        reader = PyPDF2.PdfReader(io.BytesIO(pdf_file.getvalue()))
-        return "\n".join([page.extract_text() for page in reader.pages if page.extract_text()])
-    except Exception as e:
-        print(f"Text extraction error: {e}")
-        return ""
+        return [], {}
 
 def save_image_preview(image, filename):
     """Save image preview (unchanged from original)"""
@@ -198,10 +182,8 @@ def process_documents_hierarchically(uploaded_files, get_document_embedding_func
     for uploaded_file in uploaded_files:
         try:
             # Extract hierarchical chunks
+            # May be empty (scanned PDF); its page images are still indexed below
             hierarchical_chunks, structure = extract_text_hierarchically(uploaded_file)
-            
-            if not hierarchical_chunks:
-                continue
 
             for chunk in hierarchical_chunks:
                 chunk.metadata['source'] = uploaded_file.name

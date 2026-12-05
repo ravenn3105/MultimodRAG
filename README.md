@@ -83,9 +83,9 @@ streamlit run enhanced_app.py
 ## Customization
 
 - **Chunk Sizes & Overlap**  
-Edit `chunk_sizes` and `overlap_ratios` in `hierarchical_chunker.py`.
+Edit `chunk_sizes` (maximum characters per chunk at each level) and `overlap_ratios` in `HierarchicalChunker.__init__` (`hierarchical_chunker.py`).
 - **Header Detection**  
-Add or adjust regex patterns in the `_extract_headers` method to suit your PDF formats.
+Headings are markdown (`## Title`), numbered (`2.1 Title`, accepted only when the numbering continues) or short ALL CAPS lines. Adjust `_match_heading` in `hierarchical_chunker.py` to suit your PDF formats. Running headers/footers and page numbers are removed in `_clean_lines`.
 - **Rate Limit Settings**  
 Tweak `max_calls` and `period` in `rate_limiter.py` for different quotas.
 - **LLM Model**  

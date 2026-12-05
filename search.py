@@ -25,6 +25,7 @@ def search_documents(query, index, docs_info, query_embed_fn, top_k=3):
                 "source": doc_info.get("source", "Unknown Source"),
                 "content_type": doc_info.get("content_type", "text"),
                 "page": doc_info.get("page", None),
+                "start_page": doc_info.get("start_page"),
                 "similarity": 1 / (1 + score),
                 "content": doc_info.get("content", ""),
                 "preview": doc_info.get("preview", ""),
