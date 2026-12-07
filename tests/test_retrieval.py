@@ -98,15 +98,51 @@ def test_rerank_unavailable_falls_back_to_vector_order(indexed, cohere):
 
 
 def test_page_images_only_when_relevant(indexed):
+    # Images ranked by vector search alone (page_images=0: none added for the text sources' pages)
     index, docs_info, _ = indexed
-    sources = retrieve("page image acme", index, docs_info, embed_query, mode="standard", max_images=2)
+    sources = retrieve("page image acme", index, docs_info, embed_query, mode="standard",
+                       max_images=2, page_images=0)
     images = [s for s in sources if s.content_type == "image"]
     assert 1 <= len(images) <= 2 and all(os.path.exists(s.image_path) for s in images)
     assert "page image" in images[0].label()
 
     sources = retrieve("revenue sales growth subscription", index, docs_info, embed_query,
-                       mode="standard", top_k=2)
+                       mode="standard", top_k=2, page_images=0)
     assert not [s for s in sources if s.content_type == "image"]
+
+
+@pytest.mark.parametrize("mode", retrieval.MODES)
+def test_text_sources_bring_their_page_images(indexed, mode):
+    index, docs_info, by_id = indexed
+    query = "operating costs expenses headcount"
+    plain = retrieve(query, index, docs_info, embed_query, mode=mode, top_k=2, max_images=0, page_images=0)
+    assert all(s.content_type == "text" for s in plain)
+
+    sources = retrieve(query, index, docs_info, embed_query, mode=mode, top_k=2, max_images=0, page_images=2)
+    check_sources(sources, by_id, top_k=2)
+    texts = [s for s in sources if s.content_type == "text"]
+    images = [s for s in sources if s.content_type == "image"]
+    assert [s.doc_id for s in texts] == [s.doc_id for s in plain], "text sources are unchanged"
+    assert 1 <= len(images) <= 2
+    text_pages = {(s.source, p) for s in texts for p in range(s.start_page, (s.end_page or s.start_page) + 1)}
+    assert all((s.source, s.start_page) in text_pages for s in images)
+    assert all(os.path.exists(s.image_path) and s.distance < float("inf") for s in images)
+    assert [s.distance for s in images] == sorted(s.distance for s in images)
+
+
+def test_page_images_are_ranked_by_closeness_and_not_repeated(indexed):
+    index, docs_info, by_id = indexed
+    spanning = {"source": "acme.pdf", "start_page": 1, "metadata": {"end_page": 3}}
+    query = bow("page image acme pdf img1")  # the fake image of page 2 ("acme.pdf-img1")
+    found = retrieval._page_images_of([spanning], query, index, docs_info)
+    assert [doc["page"] for doc, _ in found][:1] == [2] and len(found) == 3
+    assert {doc["source"] for doc, _ in found} == {"acme.pdf"}
+
+    # An image already found by vector search isn't added a second time
+    sources = retrieve("page image acme img0 introduction company history", index, docs_info,
+                       embed_query, mode="standard", max_images=2, page_images=3)
+    check_sources(sources, by_id)
+    assert sum(s.content_type == "image" for s in sources) <= 5
 
 
 def test_search_can_be_limited_to_some_documents(indexed):

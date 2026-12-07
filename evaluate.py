@@ -7,9 +7,11 @@ Usage:
     python evaluate.py run --answers       # also generate and grade answers (Gemini)
     python evaluate.py run --dir benchmarks/mmlongbench --scope document --answers
                                            # a benchmark prepared by mmlongbench.py
+    python evaluate.py run --answers --page-images 0 --name text-pages
+                                           # a variant, written to report-text-pages.md
 
 An evaluation directory (default eval/) holds questions.jsonl, cache/, report.md and
-results.json; its index is <dir>/data if that exists, otherwise the app's data/.
+results.json (report-<name>.md and results-<name>.json with --name); its index is <dir>/data if that exists, otherwise the app's data/.
 
 Questions, one JSON object per line. Evidence is a quote or a list of pages:
     {"id": "q001", "question": "...", "answer": "...",
@@ -78,13 +80,15 @@ class Paths:
     """Files of one evaluation directory."""
     dir: str
     data_dir: str
+    name: str = ""  # run name: report-<name>.md instead of report.md
 
     @classmethod
-    def for_dir(cls, directory: str = EVAL_DIR, data_dir: Optional[str] = None) -> "Paths":
+    def for_dir(cls, directory: str = EVAL_DIR, data_dir: Optional[str] = None,
+                name: str = "") -> "Paths":
         if data_dir is None:
             own = os.path.join(directory, "data")
             data_dir = own if os.path.isdir(own) else "data"
-        return cls(directory, data_dir)
+        return cls(directory, data_dir, name)
 
     @property
     def questions(self) -> str:
@@ -96,11 +100,11 @@ class Paths:
 
     @property
     def report(self) -> str:
-        return os.path.join(self.dir, "report.md")
+        return os.path.join(self.dir, f"report-{self.name}.md" if self.name else "report.md")
 
     @property
     def results(self) -> str:
-        return os.path.join(self.dir, "results.json")
+        return os.path.join(self.dir, f"results-{self.name}.json" if self.name else "results.json")
 
 
 # --------------------------------------------------------------------------- #
@@ -342,12 +346,13 @@ def generate_questions(docs_info: Sequence[Dict], n: int, ask_json: Callable[[st
 def run_retrieval(questions: Sequence[Dict], index, docs_info: Sequence[Dict],
                   embed_query: Callable, rerank: Callable,
                   configs: Sequence[Config] = CONFIGS, top_k: int = TOP_K,
-                  scope: str = "all") -> List[Dict]:
+                  scope: str = "all", page_images: Optional[int] = None) -> List[Dict]:
     """
     Retrieve sources for every question under every configuration and score them.
 
     scope "document" searches only the question's own file (as when a user picks
-    the document to ask about); "all" searches every indexed file.
+    the document to ask about); "all" searches every indexed file. page_images is
+    passed to retrieve (None: retrieval.PAGE_IMAGES).
     """
     from retrieval import retrieve
 
@@ -355,16 +360,21 @@ def run_retrieval(questions: Sequence[Dict], index, docs_info: Sequence[Dict],
     for config in configs:
         for q in questions:
             only = [q["source"]] if scope == "document" and q.get("source") else None
+            options = {} if page_images is None else {"page_images": page_images}
             sources = retrieve(q["question"], index, list(docs_info), embed_query,
                                rerank if config.rerank else None,
-                               mode=config.mode, top_k=top_k, sources=only)
+                               mode=config.mode, top_k=top_k, sources=only, **options)
             hit_rank = next((i for i, s in enumerate(sources, 1) if source_has_evidence(s, q)), None)
+            # Whether the model sees an evidence page itself (None: no evidence pages given)
+            image_hit = (any(s.content_type == "image" and source_has_evidence(s, q) for s in sources)
+                         if evidence_pages(q) else None)
             rows.append({
                 "config": config.name,
                 "question_id": q["id"],
                 "scored": has_evidence(q),  # counts towards retrieval metrics
                 "answerable": is_answerable(q),
                 "hit_rank": hit_rank,
+                "image_hit": image_hit,
                 "context_chars": sum(len(s.text) for s in sources),
                 "sources": [s.label() for s in sources],
                 "_sources": sources,  # for answering; not written to results.json
@@ -452,6 +462,9 @@ def summarize_rows(rows: Sequence[Dict]) -> Dict:
             item[f"hit@{k}"] = _share(scored, lambda r: bool(r["hit_rank"]) and r["hit_rank"] <= k)
         item["mrr"] = sum(1 / r["hit_rank"] for r in scored if r["hit_rank"]) / len(scored)
         item["avg_context_chars"] = sum(r["context_chars"] for r in scored) / len(scored)
+        with_pages = [r for r in scored if r.get("image_hit") is not None]
+        if with_pages:
+            item["page_image_hit"] = _share(with_pages, lambda r: r["image_hit"])
     if rows and all("grade" in r for r in rows):
         answerable = [r for r in rows if r.get("answerable", True)]
         unanswerable = [r for r in rows if not r.get("answerable", True)]
@@ -461,6 +474,11 @@ def summarize_rows(rows: Sequence[Dict]) -> Dict:
             item["cites_evidence"] = _share([r for r in answerable if r.get("scored", True)],
                                             lambda r: r["cites_evidence"])
             item["false_abstain"] = _share(answerable, lambda r: r.get("abstained", False))
+            for key, seen in (("with_image", True), ("without_image", False)):
+                group = [r for r in answerable if r.get("image_hit") is seen]
+                if any(r.get("image_hit") is not None for r in answerable):
+                    item[f"questions_{key}"] = len(group)
+                    item[f"correct_{key}"] = _share(group, lambda r: r["grade"] == "correct")
         if unanswerable:
             item["unanswerable"] = len(unanswerable)
             item["abstain_correct"] = _share(unanswerable, lambda r: r["grade"] == "correct")
@@ -508,17 +526,23 @@ def render_report(summary: Sequence[Dict], rows: Sequence[Dict], questions: Sequ
         "",
         f"{meta['date']} · {counts} · {meta.get('documents', '?')} documents, "
         f"{meta['index_entries']} indexed entries · searching {scope} · top {meta['top_k']} sources · "
-        f"embeddings `{meta['embed_model']}` · rerank `{meta['rerank_model']}`",
+        f"embeddings `{meta['embed_model']}` · rerank `{meta['rerank_model']}`"
+        + (f" · page images of text sources: {meta['page_images']}" if "page_images" in meta else ""),
         "",
         "## Retrieval",
         "",
-        "| Configuration | " + " | ".join(f"Hit@{k}" for k in HIT_KS) + " | MRR | Avg context (chars) |",
-        "|---|" + "---|" * (len(HIT_KS) + 2),
     ]
+    with_images = any("page_image_hit" in s for s in summary)
+    header = "| Configuration | " + " | ".join(f"Hit@{k}" for k in HIT_KS) + " | MRR |"
+    header += " Evidence page image |" if with_images else ""
+    lines += [header + " Avg context (chars) |",
+              "|---|" + "---|" * (len(HIT_KS) + 2 + with_images)]
     for s in summary:
         if s["questions"]:
-            lines.append(f"| {s['config']} | " + " | ".join(pct(s[f'hit@{k}']) for k in HIT_KS)
-                         + f" | {s['mrr']:.2f} | {s['avg_context_chars']:,.0f} |")
+            line = (f"| {s['config']} | " + " | ".join(pct(s[f'hit@{k}']) for k in HIT_KS)
+                    + f" | {s['mrr']:.2f} |")
+            line += f" {pct(s.get('page_image_hit'))} |" if with_images else ""
+            lines.append(line + f" {s['avg_context_chars']:,.0f} |")
     lines += [
         "",
         f"**Hit@k**: share of questions where one of the first k sources contains the evidence "
@@ -526,6 +550,10 @@ def render_report(summary: Sequence[Dict], rows: Sequence[Dict], questions: Sequ
         f"of 1/rank of the first such source. Hierarchical mode sends whole sections, so compare "
         f"hit rates together with context size.",
     ]
+    if with_images:
+        lines.append(
+            "**Evidence page image**: share of questions with evidence pages where the image of "
+            "one of those pages is among the sources, so the model sees the page itself.")
     answered = [s for s in summary if "accuracy_all" in s]
     if answered:
         with_unanswerable = any("abstain_correct" in s for s in answered)
@@ -552,6 +580,16 @@ def render_report(summary: Sequence[Dict], rows: Sequence[Dict], questions: Sequ
                 "For unanswerable questions the right answer is to say the documents don't contain it; "
                 "**Says it when wrong** is the share of answerable questions where the system said that "
                 "instead of answering. **Accuracy, all questions** counts both kinds.")
+        split = [s for s in answered if "questions_with_image" in s]
+        if split:
+            lines += ["", "### With and without the evidence page image", "",
+                      "Correct answers to answerable questions, by whether an evidence page's image "
+                      "was among the sources.", "",
+                      "| Configuration | Image in sources | Correct | Image not in sources | Correct |",
+                      "|---|---|---|---|---|"]
+            for s in split:
+                lines.append(f"| {s['config']} | {s['questions_with_image']} | {pct(s['correct_with_image'])} "
+                             f"| {s['questions_without_image']} | {pct(s['correct_without_image'])} |")
 
     if by_tag:
         names = [s["config"] for s in summary]
@@ -685,9 +723,13 @@ def _main(argv: Optional[List[str]] = None) -> int:
     run.add_argument("--scope", choices=("all", "document"), default="all",
                      help="search all indexed documents (default) or only each question's own document")
     run.add_argument("--configs", help="comma-separated subset of: " + ", ".join(c.key for c in CONFIGS))
+    run.add_argument("--page-images", type=int,
+                     help="images of the text sources' pages to add (default: retrieval's default; 0: none)")
+    run.add_argument("--name", default="",
+                     help="name this run: writes report-<name>.md and results-<name>.json")
 
     args = parser.parse_args(argv)
-    paths = Paths.for_dir(args.dir, args.data_dir)
+    paths = Paths.for_dir(args.dir, args.data_dir, getattr(args, "name", ""))
 
     configs = CONFIGS
     if getattr(args, "configs", None):
@@ -698,6 +740,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
         configs = [c for c in CONFIGS if c.key in wanted]
 
     import enhanced_documents_utils
+    import retrieval
     from rate_limiter import QuotaExceededError
 
     enhanced_documents_utils.DATA_DIR = paths.data_dir
@@ -737,7 +780,8 @@ def _main(argv: Optional[List[str]] = None) -> int:
     embed_query, rerank, embed_model, rerank_model = make_cohere(cohere_cache)
     try:
         rows = run_retrieval(questions, index, docs_info, embed_query, rerank,
-                             configs=configs, top_k=args.top_k, scope=args.scope)
+                             configs=configs, top_k=args.top_k, scope=args.scope,
+                             page_images=args.page_images)
         if args.answers:
             ask_json, answer = make_gemini(gemini_cache, args.gemini_rpm)
             run_answers(rows, questions, answer, ask_json)
@@ -754,6 +798,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
         "index_entries": len(docs_info),
         "top_k": args.top_k,
         "scope": args.scope,
+        "page_images": retrieval.PAGE_IMAGES if args.page_images is None else args.page_images,
         "embed_model": embed_model,
         "rerank_model": rerank_model,
     }

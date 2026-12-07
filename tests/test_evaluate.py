@@ -125,6 +125,29 @@ def test_benchmark_directory_with_pages_unanswerable_and_tags(indexed, cohere, g
     assert "| unanswerable | 1 |" in report and "each question's own document" in report
     assert not os.path.exists("data"), "the benchmark must not create or use the app's index"
 
+    # The text sources' page images let the model see the evidence pages
+    assert s["page_image_hit"] == 1.0 and results["meta"]["page_images"] == 3
+    assert s["questions_with_image"] == 2 and s["correct_with_image"] is not None
+    assert "Evidence page image" in report and "### With and without the evidence page image" in report
+
+
+def test_page_images_off_as_a_named_run(indexed, cohere, gemini):
+    bench = os.path.join("benchmarks", "demo")
+    write_questions(os.path.join(bench, "questions.jsonl"), PAGE_QUESTIONS)
+    args = ["run", "--dir", bench, "--data-dir", "data", "--scope", "document", "--answers",
+            "--configs", "vector-standard"]
+    assert evaluate.main(args) == 0
+    assert evaluate.main(args + ["--page-images", "0", "--name", "text-pages"]) == 0
+    with open(os.path.join(bench, "results.json"), encoding="utf-8") as f:
+        default = json.load(f)
+    with open(os.path.join(bench, "results-text-pages.json"), encoding="utf-8") as f:
+        text_pages = json.load(f)
+    assert os.path.exists(os.path.join(bench, "report-text-pages.md"))
+    assert text_pages["meta"]["page_images"] == 0
+    assert default["summary"][0]["page_image_hit"] == 1.0
+    assert text_pages["summary"][0]["page_image_hit"] == 0.0
+    assert default["summary"][0]["hit@5"] == text_pages["summary"][0]["hit@5"] == 1.0
+
 
 def test_unknown_config_is_an_error(indexed):
     with pytest.raises(SystemExit):
@@ -190,6 +213,14 @@ def test_metric_arithmetic():
     assert abs(m["mrr"] - (1 + 1 / 3 + 0 + 1 / 2) / 4) < 1e-9 and m["avg_context_chars"] == 250
     assert m["correct"] == 0.5 and m["answer_score"] == 0.625 and m["cites_evidence"] == 0.5
     assert "abstain_correct" not in m, "no unanswerable questions"
+    assert "page_image_hit" not in m and "correct_with_image" not in m, "quote evidence, no pages"
+
+    for row, seen in zip(rows, [True, False, False, True]):
+        row["image_hit"] = seen
+    m = evaluate.summarize(rows, configs)[0]
+    assert m["page_image_hit"] == 0.5
+    assert (m["questions_with_image"], m["correct_with_image"]) == (2, 1.0)
+    assert (m["questions_without_image"], m["correct_without_image"]) == (2, 0.0)
 
 
 # --------------------------------------------------------------------------- #

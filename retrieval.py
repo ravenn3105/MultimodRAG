@@ -11,6 +11,8 @@ import numpy as np
 RERANK_DOC_CHARS = 8000
 # Hierarchical mode reads a matched piece's whole section only if it is at most this long
 MAX_SECTION_CHARS = 6000
+# Images of the pages the text sources come from, added to the sources (see retrieve)
+PAGE_IMAGES = 3
 
 MODES = ("hierarchical", "standard")
 
@@ -78,7 +80,8 @@ def retrieve(query: str, index, docs_info: List[Dict],
              embed_query: Callable[[str], Optional[np.ndarray]],
              rerank: Optional[Callable[[str, List[str], int], Optional[List[Tuple[int, float]]]]] = None,
              mode: str = "hierarchical", candidates: int = 20, top_k: int = 5,
-             max_images: int = 2, sources: Optional[Collection[str]] = None) -> List[Source]:
+             max_images: int = 2, page_images: int = PAGE_IMAGES,
+             sources: Optional[Collection[str]] = None) -> List[Source]:
     """
     Find the sources to answer a query from.
 
@@ -90,6 +93,10 @@ def retrieve(query: str, index, docs_info: List[Dict],
        MAX_SECTION_CHARS, so the model sees the surrounding context.
     4. Add up to `max_images` page images that ranked within the vector top_k:
        the reranker reads text only, so images keep their vector-search rank.
+    5. Add up to `page_images` images of the pages the text sources come from,
+       closest to the query first. Questions about figures, charts and layout
+       need the page itself, and a passage often finds the right page when that
+       page's image doesn't rank on its own. 0 turns this off.
 
     `sources` limits the search to those file names (None: every indexed file).
 
@@ -120,6 +127,7 @@ def retrieve(query: str, index, docs_info: List[Dict],
             ranked = [(texts[i][0], texts[i][1], score) for i, score in order]
 
     chosen: List[Tuple[Dict, float, Optional[float]]] = []
+    matched: List[Dict] = []  # the entries that matched, before section expansion
     for doc, dist, score in ranked:
         if len(chosen) == top_k:
             break
@@ -127,6 +135,13 @@ def retrieve(query: str, index, docs_info: List[Dict],
         if any(_overlaps(unit, kept, by_id) for kept, _, _ in chosen):
             continue
         chosen.append((unit, dist, score))
+        matched.append(doc)
+
+    if page_images > 0:
+        have = {doc["doc_id"] for doc, _ in images}
+        images += [(doc, dist) for doc, dist in
+                   _page_images_of(matched, query_vector, index, docs_info)
+                   if doc["doc_id"] not in have][:page_images]
 
     sources = [_text_source(n, doc, dist, score) for n, (doc, dist, score) in enumerate(chosen, 1)]
     for doc, dist in images:
@@ -144,6 +159,42 @@ def retrieve(query: str, index, docs_info: List[Dict],
             rerank_score=None,
         ))
     return sources
+
+
+def _page_range(doc: Dict) -> Tuple[Optional[int], Optional[int]]:
+    metadata = doc.get("metadata", {})
+    start = doc.get("start_page", metadata.get("start_page"))
+    end = metadata.get("end_page")
+    if start is None or end is None or end < start:
+        end = start
+    return start, end
+
+
+def _page_images_of(texts: Sequence[Dict], query_vector: np.ndarray, index,
+                    docs_info: List[Dict]) -> List[Tuple[Dict, float]]:
+    """Page images of the pages the given text entries span, closest to the query first.
+
+    An entry's position in docs_info is its row in the index, so the image
+    vectors are read back from the index instead of being embedded again.
+    """
+    pages = set()
+    for doc in texts:
+        start, end = _page_range(doc)
+        if start is not None:
+            pages.update((doc.get("source"), p) for p in range(start, end + 1))
+    if not pages:
+        return []
+    query = np.asarray(query_vector, dtype="float32").ravel()
+    found = []
+    for i, doc in enumerate(docs_info):
+        if doc.get("content_type") == "image" and (doc.get("source"), doc.get("page")) in pages:
+            try:
+                vector = index.reconstruct(i)
+            except Exception:  # index type without stored vectors: keep page order
+                found.append((doc, float("inf")))
+                continue
+            found.append((doc, float(np.sum((np.asarray(vector) - query) ** 2))))
+    return sorted(found, key=lambda pair: pair[1])
 
 
 def _section_for(doc: Dict, by_id: Dict[str, Dict]) -> Dict:
