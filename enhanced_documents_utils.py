@@ -1,5 +1,5 @@
-# enhanced_document_utils.py
-# Modified version of your document_utils.py with hierarchical chunking
+# enhanced_documents_utils.py
+# Indexing: PDF -> hierarchical text chunks + page images -> embeddings -> FAISS index on disk.
 
 import hashlib
 import os
@@ -14,11 +14,12 @@ import faiss
 from hierarchical_chunker import HierarchicalChunker
 from rate_limiter import QuotaExceededError
 
-DATA_DIR = "data"
-os.makedirs(DATA_DIR, exist_ok=True)
+# Where the index, metadata and page images are stored. The benchmark scripts point
+# this at their own folder so they never mix with the app's index.
+DATA_DIR = os.environ.get("RAG_DATA_DIR", "data")
 
 def pdf_to_images(pdf_file):
-    """Convert PDF to images (unchanged from original)"""
+    """Render each page of an uploaded PDF as a PIL image (needs Poppler)."""
     with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
         tmp.write(pdf_file.getvalue())
         tmp_path = tmp.name
@@ -41,12 +42,6 @@ def extract_text_hierarchically(pdf_file):
         print(f"Hierarchical text extraction error: {e}")
         return [], {}
 
-def save_image_preview(image, filename):
-    """Save image preview (unchanged from original)"""
-    path = os.path.join(DATA_DIR, filename)
-    image.save(path)
-    return path
-
 def save_hierarchical_embeddings_and_info(embeddings_data, hierarchical_chunks, docs_info):
     """Add newly processed documents to the saved index.
 
@@ -54,7 +49,7 @@ def save_hierarchical_embeddings_and_info(embeddings_data, hierarchical_chunks, 
     processed file: re-uploading a file replaces its previous entries.
 
     docs_info[i] must describe embeddings_data[i]: FAISS returns row positions,
-    and search_documents looks up metadata by that same position.
+    and retrieval looks up metadata by that same position.
     """
     if not embeddings_data:
         return
@@ -103,6 +98,7 @@ def save_hierarchical_embeddings_and_info(embeddings_data, hierarchical_chunks, 
             kept_docs_info = [old_docs_info[row] for row in keep_rows]
 
     all_docs_info = kept_docs_info + list(docs_info)
+    os.makedirs(DATA_DIR, exist_ok=True)
 
     # Build the FAISS index; row i corresponds to all_docs_info[i]
     index = faiss.IndexFlatL2(new_vectors.shape[1])
@@ -130,22 +126,8 @@ def save_hierarchical_embeddings_and_info(embeddings_data, hierarchical_chunks, 
     with open(os.path.join(DATA_DIR, "chunk_relationships.pkl"), "wb") as f:
         pickle.dump(chunk_relationships, f)
 
-def save_embeddings_and_info(embeddings_data, docs_info):
-    """Original save function for backward compatibility"""
-    if not embeddings_data:
-        return
-        
-    vectors = [item["embedding"].astype("float32") for item in embeddings_data]
-    index = faiss.IndexFlatL2(len(vectors[0]))
-    index.add(np.vstack(vectors))
-
-    faiss.write_index(index, os.path.join(DATA_DIR, "faiss.index"))
-
-    with open(os.path.join(DATA_DIR, "docs_info.pkl"), "wb") as f:
-        pickle.dump(docs_info, f)
-
 def load_embeddings_and_info():
-    """Load embeddings with hierarchical support"""
+    """Load the saved index: (faiss index or None, docs_info, chunk relationships)."""
     index_path = os.path.join(DATA_DIR, "faiss.index")
     docs_path = os.path.join(DATA_DIR, "docs_info.pkl")
     relationships_path = os.path.join(DATA_DIR, "chunk_relationships.pkl")
@@ -263,6 +245,7 @@ def process_documents_hierarchically(
                 "preview": chunk.content[:200] + "..." if len(chunk.content) > 200 else chunk.content,
             })
 
+        os.makedirs(DATA_DIR, exist_ok=True)
         for page_num, (image, vector) in enumerate(zip(images, image_vectors), 1):
             page_id = f"{name}_page_{page_num}"
             path = page_image_path(name, page_num)

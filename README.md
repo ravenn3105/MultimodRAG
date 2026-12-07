@@ -1,105 +1,152 @@
-# Multimodal RAG with Hierarchical Chunking & Rate Limiting
+# Multimodal RAG over PDFs: hierarchical chunking, reranking, cited answers
 
-Enhanced Streamlit application for Retrieval-Augmented Generation (RAG) that indexes text and images, preserves document structure through hierarchical chunking, and enforces client-side rate limiting for Cohere embeddings.
+Ask questions about your PDFs and get answers that cite their sources by file, page and section. Each PDF is indexed two ways: as text chunks that follow the document's own headings, and as page images. Charts, tables and scanned or slide-style pages can therefore be found even when they have no usable text. A Streamlit app handles indexing and search, and an evaluation harness measures retrieval and answer quality, including on a public benchmark.
 
-**Results** (30 questions on the BERT paper): the evidence for 29 of 30 questions is found in the top 5 sources, adding Cohere Rerank raises Hit@1 from 87% to 97%, and 97% of answers are graded correct. [Details](#results)
+**Results** (30 questions on the BERT paper): the evidence for 29 of 30 questions is found in the top 5 sources, adding Cohere Rerank raises Hit@1 from 87% to 97%, and 97% of answers are graded correct. On the harder [MMLongBench-Doc](#mmlongbench-doc) benchmark the evidence page is in the top 5 for about 90% of questions, but only about 40% of answers are correct. The evaluation traces the gap to page images: answers are correct for 17 of 26 questions when the evidence page's image is among the sources, and for 3 of 20 when it is not.
 
-## Features
+## How it works
 
-- **Multimodal Retrieval**: Index text and image content from PDFs.
-- **Hierarchical Chunking**: Split documents into nested levels (sections, paragraphs, sentences) for improved context preservation.
-- **Vector Search**: FAISS-based nearest-neighbor search for embeddings.
-- **LLM Integration**: Generate answers using Google Gemini.
-- **Rate Limiting**: Token-bucket implementation (90 calls/minute) to avoid 429 errors on Cohere Trial key.
-- **Interactive UI**: Streamlit interface with three tabs:
-  1. **Index Documents** – Upload and process PDFs with optional hierarchical chunking.
-  2. **Search** – Perform hierarchical or standard search with real-time API quota display.
-  3. **Hierarchical Analysis** – Visualize chunk distribution and explore document structure.
-- **App Health Indicator**: “✅ App is running!” banner on startup, plus quota metrics.
+```mermaid
+flowchart LR
+    PDF[PDF] --> T[Text per page] --> C[Hierarchical chunker<br/>sections, subsections, passages]
+    PDF --> I[Page images]
+    C --> E[Cohere embed-v4.0<br/>batched]
+    I --> E
+    E --> F[(FAISS index<br/>+ metadata)]
+    Q[Question] --> QE[Query embedding] --> F
+    F --> R[Top 20 candidates] --> RR[Cohere Rerank] --> S[Top 5 passages<br/>+ up to 2 page images]
+    S --> G[Gemini] --> A[Answer with citations 1, 2, ...]
+```
 
-## Quick Start
+- **Chunking follows the document's structure.** Headings (numbered, markdown or ALL CAPS) become sections and subsections. Numbered list items are not mistaken for headings, running headers, footers and page numbers are removed, and every chunk records its page range. Long sections are split into overlapping passages.
+- **Multimodal retrieval.** Text chunks and page images share one embedding space (Cohere `embed-v4.0`), so a question can match a chart or a slide directly. Page images are sent to Gemini as images.
+- **Rerank, then expand.** The top 20 vector matches are reranked with Cohere Rerank. In *Hierarchical* mode a matched passage is replaced by its whole section (when short enough), so the model sees the surrounding context.
+- **Cited answers.** Gemini answers from numbered sources and cites them as [1], [2]. The app shows each source with its page image and whether it was cited. The model is told to say when the sources don't contain the answer instead of guessing.
+- **Built for a rate-limited trial key.** Texts are embedded 96 per call, and page images are batched up to the request size limit. A thread-safe sliding-window rate limiter paces the calls. Unchanged files are skipped by content fingerprint, and when the monthly quota runs out, indexing stops cleanly without leaving a half-indexed file.
 
-### Prerequisites
+## Quick start
 
-- Python 3.9 or higher  
-- Cohere Trial API key  
-- Google Gemini API key  
+Requirements: Python 3.10+, [Poppler](https://poppler.freedesktop.org/) on `PATH` (for rendering pages), a Cohere API key and a Google Gemini API key.
 
-### Installation
-
-1. Clone this repository:
+```bash
 git clone https://github.com/your-username/multimodal-rag.git
 cd multimodal-rag
-
-
-2. Install dependencies:
 pip install -r requirements.txt
+```
 
+Create `config.py` in the project root (it is git-ignored):
 
-3. Create a `config.py` in the project root:
+```python
 COHERE_API_KEY = "your-cohere-api-key"
 GEMINI_API_KEY = "your-gemini-api-key"
-GEMINI_MODEL = "gemini-pro"
-COHERE_RERANK_MODEL = "rerank-v3.5"  # optional; any Cohere rerank model
+GEMINI_MODEL = "gemini-3.5-flash-lite"   # any Gemini model that accepts images
+COHERE_RERANK_MODEL = "rerank-v3.5"      # optional
+```
 
+Run the app:
 
-## Project Structure
-
-multimodal-rag/
-├── enhanced_app.py # Main Streamlit application
-├── embeddings.py # Rate-limited Cohere embeddings
-├── rate_limiter.py # Token-bucket rate limiter
-├── hierarchical_chunker.py # Hierarchical chunking implementation
-├── enhanced_document_utils.py # PDF parsing & chunk management
-├── search.py # FAISS-based retrieval logic
-├── config.py # API key configuration
-├── requirements.txt # Python dependencies
-└── data/ # Persisted FAISS index & metadata
-
-
-## Usage
-
-1. Run the app:
+```bash
 streamlit run enhanced_app.py
+```
 
-2. **Index Documents**  
-- Navigate to the **Index Documents** tab.  
-- Upload one or more PDF files.  
-- Toggle **Use Hierarchical Chunking** for structure-aware processing.  
-- Watch the progress bar and API quota warnings.
+## Using the app
 
-3. **Search**  
-- Go to the **Search** tab.  
-- Enter a natural-language query.  
-- Choose **Hierarchical** or **Standard** mode.  
-- View the AI-generated answer and, for hierarchical mode, context hierarchy.
+1. **Index Documents**: upload PDFs and click *Process Documents*. Re-uploading a changed file replaces its old entries, and unchanged files are skipped.
+2. **Search**: ask a question. You can choose:
+   - the mode: **Hierarchical** (whole sections as context) or **Standard** (only the matching passages);
+   - the documents to search in (all of them by default).
 
-4. **Analyze Structure**  
-- Open the **Hierarchical Analysis** tab.  
-- Inspect chunk level distribution charts.  
-- Explore document sections and subsections interactively.
+   The answer cites its sources, and each source can be expanded to show the passage and its page image.
+3. **Hierarchical Analysis**: see how each document was split into levels and browse its sections.
 
-5. **Monitor Quota**  
-- Check remaining Cohere API calls in the header or sidebar.  
-- The app will auto-throttle when nearing the limit.
+The sidebar shows the Cohere calls left in the current minute and lets you clear the index.
+
+## Project structure
+
+```
+enhanced_app.py              Streamlit UI
+enhanced_documents_utils.py  Indexing: PDF -> chunks + page images -> embeddings -> FAISS on disk
+hierarchical_chunker.py      Heading detection, header/footer removal, section tree, splitting
+embedding_rate_limit.py      Cohere embed (batched) and rerank, quota and rate-limit handling
+rate_limiter.py              Thread-safe sliding-window rate limiter
+retrieval.py                 Vector search -> rerank -> section expansion -> numbered sources
+search.py                    Cited answers with Gemini (text and page images)
+evaluate.py                  Evaluation harness (retrieval and answer metrics)
+mmlongbench.py               Downloads and indexes the MMLongBench-Doc benchmark subset
+tests/                       Unit and end-to-end tests (fake APIs, no keys needed)
+data/                        The app's index and page images (git-ignored)
+```
 
 ## Evaluation
 
-`evaluate.py` measures how well retrieval and answers work on the documents you have indexed, comparing vector search with and without Cohere Rerank, in Standard and Hierarchical mode.
+`evaluate.py` compares four configurations: vector search with and without Cohere Rerank, each in Standard and Hierarchical mode. A retrieved source counts as a **hit** if it contains the question's evidence: either a quote copied from the document, or one of the evidence pages for a passage or page image. Because hits are defined by the evidence rather than by chunk IDs, results stay comparable when the chunking changes.
 
-```
-python evaluate.py generate --n 30   # draft questions from indexed passages (Gemini)
+Reported metrics:
+- **Retrieval**: Hit@1/3/5, MRR and context size.
+- **Answers**, with `--answers`, graded by Gemini against a reference answer:
+  - correctness;
+  - whether the answer cites the evidence;
+  - for unanswerable questions, whether the system says the documents don't contain the answer.
+
+Every API result is cached, so re-running costs nothing, and a run stopped by the Cohere quota resumes where it left off.
+
+### On your own documents
+
+```bash
+python evaluate.py generate --n 30   # draft questions from your indexed passages (Gemini)
 python evaluate.py run               # retrieval metrics -> eval/report.md
-python evaluate.py run --answers     # also generate and grade answers (Gemini)
+python evaluate.py run --answers     # also generate and grade answers
 ```
 
-- Questions are stored in `eval/questions.jsonl` with a reference answer and an evidence quote copied from the document. Generated questions are a draft: review them and add your own.
-- A retrieved source is a hit if it contains the evidence quote, so results stay comparable when chunking changes. The report gives Hit@1/3/5, MRR, context size and, with `--answers`, answer correctness and whether the answer cites the evidence.
-- API results are cached in `eval/cache/`: a first run with N questions costs about N query embeddings and N reranks; re-runs cost nothing, and a run stopped by the Cohere quota resumes where it left off.
+Questions are drafted into `eval/questions.jsonl`, each with a reference answer and an evidence quote. Review them and add your own.
+
+### Public benchmark: MMLongBench-Doc
+
+[MMLongBench-Doc](https://huggingface.co/datasets/yubo2333/MMLongBench-Doc) (NeurIPS 2024 Datasets & Benchmarks) is a set of 1,091 questions about 135 long PDFs: research reports, papers, brochures, guidebooks, slide decks and financial reports. Its questions need text, tables, charts, figures and page layout, a third span several pages, and about a fifth cannot be answered from the document. That makes it much harder than generated questions.
+
+`mmlongbench.py` takes a reproducible subset: the dataset revision is pinned, and documents are chosen by a seeded draw that alternates between document types. It indexes the subset into its own folder, so the app's index is untouched.
+
+```bash
+python mmlongbench.py prepare --docs 15 --max-pages 60   # download PDFs and questions (free)
+python mmlongbench.py index --dry-run                    # how many Cohere calls indexing needs
+python mmlongbench.py index                              # embed into benchmarks/mmlongbench/data
+python evaluate.py run --dir benchmarks/mmlongbench --scope document --answers
+```
+
+With the defaults the subset has 15 documents (385 pages) and 118 questions:
+
+| Question type | Text | Layout | Table | Chart | Figure | Multi-page | Unanswerable |
+|---|---|---|---|---|---|---|---|
+| Questions | 34 | 20 | 12 | 13 | 42 | 35 | 27 |
+
+These counts overlap: a question can need more than one kind of evidence. The 60-page cap leaves out the benchmark's financial reports (10-Ks run to 70+ pages): raise `--max-pages` to include them, at the cost of more indexing time and disk. Indexing takes about 31 Cohere calls. A full run with `--answers` takes about 236 more, plus Gemini calls for answers and grades. Use `--configs rerank-standard` to evaluate a single configuration.
+
+Each question is asked about one document, as in the benchmark (`--scope document`). The report breaks results down by question type. Grading here uses Gemini as a judge, while the official leaderboard uses GPT-4o answer extraction with rule-based matching, so scores are indicative and not directly comparable. Documents and questions are downloaded, not stored in this repository.
 
 ### Results
 
-30 questions about the BERT paper (`bert.pdf`, 16 pages, 143 indexed text chunks and page images), top 5 sources, `embed-v4.0` embeddings, `rerank-v3.5` reranking, answers graded by Gemini. 
+#### MMLongBench-Doc
+
+62 questions about 7 of the subset's documents (two academic papers, three administration and industry files including a scanned one, a chip datasheet and a product brochure; 473 indexed text chunks and page images). 46 questions are answerable and 16 are not. Each question is asked about its own document, with the top 5 sources.
+
+| Configuration | Hit@1 | Hit@5 | MRR | Answers correct | Declines unanswerable | Declines answerable |
+|---|---|---|---|---|---|---|
+| Vector search, standard | 60% | 88% | 0.72 | **43%** | 94% | 35% |
+| Vector search, hierarchical | 65% | **93%** | **0.78** | 41% | 94% | 33% |
+| Vector + rerank, standard | 58% | 91% | 0.73 | 41% | 88% | 35% |
+| Vector + rerank, hierarchical | 58% | 93% | 0.74 | 37% | 94% | 35% |
+
+- **Retrieval finds the right page, but answers lag far behind.** The evidence page is in the top 5 for about 90% of questions, yet only about 40% of answers are correct, compared with 97% on the BERT paper below.
+- **The gap is page images.** A text passage from the evidence page counts as a hit, but questions about figures, charts and layout (for example "how many signatures are on pages 15 and 16?") need the page itself. In the best configuration, answers are correct for 17 of 26 questions when the evidence page's image is among the sources, and for 3 of 20 when it is not. In 13 of those 20, the model says the sources don't contain the answer. Page images compete with text chunks for the 5 slots, so on text-heavy documents they are often left out.
+- **The model rarely guesses.** It declines 88–94% of unanswerable questions, but it also declines about a third of answerable ones, mostly when the needed page image is missing.
+- **Reranking doesn't help here.** The reranker reads only text, so it can't judge scanned pages, slides or figures. Hit@1 stays at 58–65% with or without it, while on the BERT paper reranking raised Hit@1 from 87% to 97%.
+- **Hierarchical mode retrieves best but doesn't answer better.** It has the highest Hit@5 and MRR, but the extra section text doesn't help with questions that depend on visuals.
+
+The other 8 documents of the subset weren't indexed for this run. Scores are graded by Gemini and aren't comparable with the official leaderboard (see above).
+
+#### BERT paper
+
+30 questions about the BERT paper (`bert.pdf`, 16 pages, 143 indexed text chunks and page images), top 5 sources, `embed-v4.0` embeddings, `rerank-v3.5` reranking, answers graded by Gemini.
 
 | Configuration | Hit@1 | Hit@5 | MRR | Avg context (chars) | Answers correct |
 |---|---|---|---|---|---|
@@ -108,27 +155,30 @@ python evaluate.py run --answers     # also generate and grade answers (Gemini)
 | **Vector + rerank, standard** | **97%** | **97%** | **0.97** | 7,609 | 97% |
 | Vector + rerank, hierarchical | 97% | 97% | 0.97 | 10,994 | 97% |
 
-- **Reranking puts the right passage first more often**: Hit@1 goes from 87% to 97% and MRR from 0.91 to 0.97, for one extra Cohere call per question.
-- **Hierarchical mode roughly doubles the text sent to the model** with no gain on these single-fact questions.
-- **Answers are equally good in every configuration**: the evidence is in the top 5 for 29 of 30 questions and the model reads all five, so the configurations differ mainly in cost.
+- **Reranking puts the right passage first more often.** Hit@1 goes from 87% to 97% and MRR from 0.91 to 0.97, for one extra Cohere call per question.
+- **Hierarchical mode roughly doubles the text sent to the model**, with no gain on these single-fact questions.
+- **Answers are equally good in every configuration.** The evidence is in the top 5 for 29 of 30 questions, and the model reads all five sources, so the configurations differ mainly in cost.
 - **The one miss is an ambiguous question** ("How many epochs was the model fine-tuned for?"): the paper uses 2 or 3 epochs depending on the task.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+The tests use the real numpy, FAISS and Pillow libraries with fake Cohere and Gemini clients and fake PDFs, so no API keys or Poppler are needed. They cover the chunker, index/metadata alignment, re-indexing, batching, quota handling, retrieval, citations, the evaluation metrics, an end-to-end evaluation run and the Streamlit app itself (run headless with Streamlit's `AppTest`). GitHub Actions runs them on Python 3.10 and 3.12.
 
 ## Customization
 
-- **Chunk Sizes & Overlap**  
-Edit `chunk_sizes` (maximum characters per chunk at each level) and `overlap_ratios` in `HierarchicalChunker.__init__` (`hierarchical_chunker.py`).
-- **Header Detection**  
-Headings are markdown (`## Title`), numbered (`2.1 Title`, accepted only when the numbering continues) or short ALL CAPS lines. Adjust `_match_heading` in `hierarchical_chunker.py` to suit your PDF formats. Running headers/footers and page numbers are removed in `_clean_lines`.
-- **Rate Limit Settings**  
-Tweak `max_calls` and `period` in `rate_limiter.py` for different quotas.
-- **LLM Model**  
-Change `GEMINI_MODEL` in `config.py` to use alternative Gemini variants.
+- **Chunk sizes and overlap**: `chunk_sizes` (maximum characters per level) and `overlap_ratios` in `HierarchicalChunker.__init__`.
+- **Heading detection**: `_match_heading` in `hierarchical_chunker.py`. Running headers, footers and page numbers are removed in `_clean_lines`.
+- **Retrieval**: `candidates`, `top_k` and `max_images` in `retrieval.retrieve`, and `MAX_SECTION_CHARS` for section expansion.
+- **Rate limits**: `max_calls` and `period` of the limiters in `rate_limiter.py` and `embedding_rate_limit.py`.
+- **Index location**: set `RAG_DATA_DIR` to keep the index somewhere other than `data/`.
 
 ## Troubleshooting
 
-- **429 Rate Limit Errors**  
-Confirm the rate limiter is active and reduce document processing concurrency.
-- **KeyError: 'source'**  
-Ensure `search.py` uses `doc_info.get("source", "Unknown Source")`.
-- **Answer Bolded**  
-Verify you use `st.write(answer)` or `st.markdown(f"{answer}")`, not `**{answer}**`.
+- **"Cohere API quota used up"**: Cohere trial keys allow 1,000 calls per month. Already-indexed files are kept, and files that were not indexed can be uploaded again after the reset.
+- **"Unable to get page count. Is poppler installed and in PATH?"**: install Poppler (see `requirements.txt`) and restart the terminal.
+- **"Saved index has N vectors but docs_info has M entries"**: the index was written by an old version. Use *Clear All Data* in the sidebar and re-index.

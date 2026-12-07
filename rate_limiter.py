@@ -16,7 +16,8 @@ class QuotaExceededError(Exception):
 
 class RateLimiter:
     """
-    Token bucket rate limiter for API calls
+    Sliding-window rate limiter: at most max_calls calls in any period seconds.
+    Thread-safe; acquire() waits for a free slot, try_acquire() doesn't.
     """
     def __init__(self, max_calls: int = 90, period: float = 60.0):
         """
@@ -30,7 +31,6 @@ class RateLimiter:
         self.period = period
         self.lock = threading.Lock()
         self.calls = []
-        print(f"🚦 Rate limiter initialized: {max_calls} calls per {period} seconds")
     
     def acquire(self):
         """
@@ -51,7 +51,7 @@ class RateLimiter:
                 sleep_time = self.period - (current_time - oldest_call) + 0.1  # Small buffer
                 
                 if sleep_time > 0:
-                    print(f"⏳ Rate limit reached. Waiting {sleep_time:.1f} seconds...")
+                    print(f"Rate limit reached. Waiting {sleep_time:.1f} seconds...")
                     time.sleep(sleep_time)
                     
                     # Clean up old calls after sleeping

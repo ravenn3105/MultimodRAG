@@ -1,5 +1,5 @@
-# enhanced_app.py (UPDATED VERSION WITH RATE LIMITING DISPLAY)
-# Add these modifications to your existing enhanced_app.py
+# enhanced_app.py
+# Streamlit UI: index PDFs, ask questions with cited answers, inspect the document structure.
 
 import streamlit as st
 import matplotlib.pyplot as plt
@@ -14,6 +14,7 @@ from embedding_rate_limit import (
     get_rate_limiter_stats,
     rerank_texts,
 )
+import enhanced_documents_utils
 from enhanced_documents_utils import (
     load_embeddings_and_info,
     save_hierarchical_embeddings_and_info,
@@ -30,9 +31,6 @@ if 'faiss_index' not in st.session_state:
     st.session_state.faiss_index = index
     st.session_state.docs_info = docs_info
     st.session_state.chunk_relationships = relationships
-
-if 'embedding_buffer' not in st.session_state:
-    st.session_state.embedding_buffer = []
 
 st.set_page_config(page_title="Enhanced Multimodal RAG", layout="wide")
 st.title("🚀 Enhanced Multimodal RAG with Hierarchical Chunking")
@@ -87,91 +85,63 @@ with tab1:
     except Exception:
         pass
     
-    col1, col2 = st.columns([3, 1])
-    
-    with col1:
-        uploaded_files = st.file_uploader(
-            "Upload PDF Reports", 
-            type=["pdf"], 
-            accept_multiple_files=True,
-            help="Upload PDFs to create hierarchical chunks that preserve document structure"
-        )
-    
-    with col2:
-        use_hierarchical = st.checkbox(
-            "Use Hierarchical Chunking", 
-            value=True,
-            help="Enable structure-aware chunking for better context preservation"
-        )
-    
+    uploaded_files = st.file_uploader(
+        "Upload PDF Reports",
+        type=["pdf"],
+        accept_multiple_files=True,
+        help="Text is split along the document's headings; every page is also indexed as an image."
+    )
+
     if uploaded_files and st.button("🔄 Process Documents", type="primary"):
         progress_bar = st.progress(0)
         status_text = st.empty()
-        total_files = len(uploaded_files)
-        
-        if use_hierarchical:
-            # Use enhanced hierarchical processing with rate limiting
-            status_text.text("Using hierarchical chunking with rate limiting for API calls...")
-            
-            def show_progress(done, total, message):
-                progress_bar.progress(done / total if total else 1.0)
-                status_text.text(message)
 
-            try:
-                result = process_documents_hierarchically(
-                    uploaded_files,
-                    embed_texts,
-                    embed_images,
-                    existing_docs_info=st.session_state.docs_info,
-                    progress=show_progress,
+        def show_progress(done, total, message):
+            progress_bar.progress(done / total if total else 1.0)
+            status_text.text(message)
+
+        try:
+            result = process_documents_hierarchically(
+                uploaded_files,
+                embed_texts,
+                embed_images,
+                existing_docs_info=st.session_state.docs_info,
+                progress=show_progress,
+            )
+
+            # Save the files that were fully embedded, even if a later one failed
+            if result.embeddings:
+                save_hierarchical_embeddings_and_info(
+                    result.embeddings,
+                    result.chunks,
+                    result.docs_info
                 )
+                index, docs_info, relationships = load_embeddings_and_info()
+                st.session_state.faiss_index = index
+                st.session_state.docs_info = docs_info
+                st.session_state.chunk_relationships = relationships
 
-                # Save the files that were fully embedded, even if a later one failed
-                if result.embeddings:
-                    save_hierarchical_embeddings_and_info(
-                        result.embeddings,
-                        result.chunks,
-                        result.docs_info
-                    )
+            if result.indexed:
+                st.success(f"✅ Indexed {len(result.indexed)} file(s): {', '.join(result.indexed)}")
+            for name, reason in result.skipped:
+                st.info(f"⏭️ Skipped {name}: {reason}")
+            for name, error in result.failed:
+                if not result.stopped or error != result.stopped:
+                    st.error(f"❌ {name} was not indexed: {error}")
+            if result.stopped:
+                st.error(f"🛑 Indexing stopped: {result.stopped}")
 
-                    # Update session state
-                    index, docs_info, relationships = load_embeddings_and_info()
-                    st.session_state.faiss_index = index
-                    st.session_state.docs_info = docs_info
-                    st.session_state.chunk_relationships = relationships
+            if result.chunks:
+                level_counts = {}
+                for chunk in result.chunks:
+                    level_counts[chunk.level] = level_counts.get(chunk.level, 0) + 1
 
-                if result.indexed:
-                    st.success(f"✅ Indexed {len(result.indexed)} file(s): {', '.join(result.indexed)}")
-                for name, reason in result.skipped:
-                    st.info(f"⏭️ Skipped {name}: {reason}")
-                for name, error in result.failed:
-                    if not result.stopped or error != result.stopped:
-                        st.error(f"❌ {name} was not indexed: {error}")
-                if result.stopped:
-                    st.error(f"🛑 Indexing stopped: {result.stopped}")
+                st.info(f"Created {len(result.chunks)} hierarchical chunks across {len(level_counts)} levels")
+                df_levels = pd.DataFrame(list(level_counts.items()), columns=['Level', 'Count'])
+                st.bar_chart(df_levels.set_index('Level'))
 
-                if result.chunks:
-                    # Show chunking statistics
-                    level_counts = {}
-                    for chunk in result.chunks:
-                        level_counts[chunk.level] = level_counts.get(chunk.level, 0) + 1
-
-                    st.info(f"Created {len(result.chunks)} hierarchical chunks across {len(level_counts)} levels")
-
-                    # Display level distribution
-                    df_levels = pd.DataFrame(
-                        list(level_counts.items()),
-                        columns=['Level', 'Count']
-                    )
-                    st.bar_chart(df_levels.set_index('Level'))
-
-            except Exception as e:
-                st.error(f"Error during processing: {e}")
-            
-        else:
-            # Use original processing method
-            status_text.text("Using standard chunking...")
-            st.warning("Standard chunking selected. For better results, enable hierarchical chunking.")
+        except Exception as e:
+            st.error(f"Error during processing: {e}")
 
 # ------------------- Tab 2: Search with citations ------------------- #
 def escape_markdown_dollars(text):
@@ -210,6 +180,14 @@ with tab2:
             )
         )
     
+    indexed_files = sorted({doc.get("source", "") for doc in st.session_state.docs_info if doc.get("source")})
+    selected_files = st.multiselect(
+        "Search in",
+        indexed_files,
+        placeholder="All documents",
+        help="Leave empty to search every indexed document.",
+    )
+
     if query:
         if st.session_state.faiss_index is None:
             st.warning("⚠️ No documents indexed yet. Please upload and process documents first.")
@@ -225,6 +203,7 @@ with tab2:
                         rerank_texts,
                         mode=search_mode.lower(),
                         top_k=5,
+                        sources=selected_files or None,
                     )
                 except QuotaExceededError as e:
                     sources, quota_error = [], str(e)
@@ -276,7 +255,7 @@ with tab3:
         hierarchical_docs = [doc for doc in st.session_state.docs_info if doc.get('content_type') == 'hierarchical_text']
         
         if not hierarchical_docs:
-            st.warning("⚠️ No hierarchical chunks found. Enable hierarchical chunking when processing documents.")
+            st.warning("⚠️ No text chunks found: the indexed PDFs have no extractable text (e.g. scans).")
         else:
             col1, col2 = st.columns(2)
             
@@ -397,7 +376,7 @@ with st.sidebar:
             try:
                 # Clear all data files
                 for file_name in ["faiss.index", "docs_info.pkl", "chunk_relationships.pkl"]:
-                    file_path = os.path.join("data", file_name)
+                    file_path = os.path.join(enhanced_documents_utils.DATA_DIR, file_name)
                     if os.path.exists(file_path):
                         os.remove(file_path)
                 

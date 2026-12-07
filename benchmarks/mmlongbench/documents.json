@@ -1,0 +1,83 @@
+{
+  "dataset": "yubo2333/MMLongBench-Doc",
+  "revision": "2ff6aa9237fc777b6627dc57a486e9225ac5fb86",
+  "seed": 0,
+  "max_pages": 60,
+  "documents": [
+    {
+      "doc_id": "2310.07609v1.pdf",
+      "doc_type": "Academic paper",
+      "pages": 10
+    },
+    {
+      "doc_id": "3276a5b991c49cf5f9a4af0f7d6fce67.pdf",
+      "doc_type": "Administration/Industry file",
+      "pages": 16
+    },
+    {
+      "doc_id": "NYU_graduate.pdf",
+      "doc_type": "Brochure",
+      "pages": 30
+    },
+    {
+      "doc_id": "DSA-278777.pdf",
+      "doc_type": "Guidebook",
+      "pages": 21
+    },
+    {
+      "doc_id": "earlybird-110722143746-phpapp02_95.pdf",
+      "doc_type": "Research report / Introduction",
+      "pages": 41
+    },
+    {
+      "doc_id": "efis-140411041451-phpapp01_95.pdf",
+      "doc_type": "Tutorial/Workshop",
+      "pages": 32
+    },
+    {
+      "doc_id": "fd76bbefe469561966e5387aa709c482.pdf",
+      "doc_type": "Academic paper",
+      "pages": 17
+    },
+    {
+      "doc_id": "a5879805d70c854ea4361e43a84e3bb2.pdf",
+      "doc_type": "Administration/Industry file",
+      "pages": 15
+    },
+    {
+      "doc_id": "NUS-Business-School-BBA-Brochure-2024.pdf",
+      "doc_type": "Brochure",
+      "pages": 24
+    },
+    {
+      "doc_id": "watch_d.pdf",
+      "doc_type": "Guidebook",
+      "pages": 27
+    },
+    {
+      "doc_id": "Pew-Research-Center_Hispanic-Identity-Report_12.20.2017.pdf",
+      "doc_type": "Research report / Introduction",
+      "pages": 32
+    },
+    {
+      "doc_id": "formwork-150318073913-conversion-gate01_95.pdf",
+      "doc_type": "Tutorial/Workshop",
+      "pages": 60
+    },
+    {
+      "doc_id": "2310.09158v1.pdf",
+      "doc_type": "Academic paper",
+      "pages": 23
+    },
+    {
+      "doc_id": "e79deb02a0c0e87511080836c5d4347b.pdf",
+      "doc_type": "Administration/Industry file",
+      "pages": 17
+    },
+    {
+      "doc_id": "transform-software-delivery-with-valueedge-brochure.pdf",
+      "doc_type": "Brochure",
+      "pages": 20
+    }
+  ]
+}

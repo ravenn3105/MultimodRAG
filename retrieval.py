@@ -3,7 +3,7 @@
 
 import re
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Collection, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -53,24 +53,32 @@ class Source:
 
 
 def vector_candidates(query_vector: np.ndarray, index, docs_info: List[Dict],
-                      n: int) -> List[Tuple[Dict, float]]:
-    """The n nearest docs_info entries to the query vector, closest first."""
-    n = min(n, index.ntotal)
-    if n <= 0:
+                      n: int, sources: Optional[Collection[str]] = None) -> List[Tuple[Dict, float]]:
+    """The n nearest docs_info entries to the query vector, closest first.
+
+    With `sources`, only entries from those files count. The index is a flat
+    (exact) index, so searching all of it and filtering is still cheap.
+    """
+    k = index.ntotal if sources is not None else min(n, index.ntotal)
+    if k <= 0 or n <= 0:
         return []
-    distances, ids = index.search(np.asarray([query_vector], dtype="float32"), n)
-    return [
+    distances, ids = index.search(np.asarray([query_vector], dtype="float32"), k)
+    found = [
         (docs_info[i], float(d))
         for d, i in zip(distances[0], ids[0])
         if 0 <= i < len(docs_info)  # FAISS pads missing results with -1
     ]
+    if sources is not None:
+        allowed = set(sources)
+        found = [(doc, d) for doc, d in found if doc.get("source") in allowed]
+    return found[:n]
 
 
 def retrieve(query: str, index, docs_info: List[Dict],
              embed_query: Callable[[str], Optional[np.ndarray]],
              rerank: Optional[Callable[[str, List[str], int], Optional[List[Tuple[int, float]]]]] = None,
              mode: str = "hierarchical", candidates: int = 20, top_k: int = 5,
-             max_images: int = 2) -> List[Source]:
+             max_images: int = 2, sources: Optional[Collection[str]] = None) -> List[Source]:
     """
     Find the sources to answer a query from.
 
@@ -83,6 +91,8 @@ def retrieve(query: str, index, docs_info: List[Dict],
     4. Add up to `max_images` page images that ranked within the vector top_k:
        the reranker reads text only, so images keep their vector-search rank.
 
+    `sources` limits the search to those file names (None: every indexed file).
+
     Returns:
         Sources numbered from 1, text first (best first), then images.
     """
@@ -94,7 +104,7 @@ def retrieve(query: str, index, docs_info: List[Dict],
     if query_vector is None:
         return []
 
-    found = vector_candidates(query_vector, index, docs_info, candidates)
+    found = vector_candidates(query_vector, index, docs_info, candidates, sources)
     by_id = {doc["doc_id"]: doc for doc in docs_info}
 
     # The level-0 chunk is the whole document: too broad to cite, too long to send

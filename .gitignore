@@ -5,8 +5,19 @@ config.py
 # Persisted FAISS index, metadata and page images
 data/
 
-# Evaluation API cache (questions and report are worth committing)
+# Evaluation on your own documents (questions, cache, report)
 eval/
+
+# Benchmarks: downloaded documents and questions, index and API cache.
+# Keep report.md and results.json.
+benchmarks/*/source/
+benchmarks/*/documents/
+benchmarks/*/data/
+benchmarks/*/cache/
+benchmarks/*/questions.jsonl
+
+# Tests
+.pytest_cache/
 
 # Python
 __pycache__/

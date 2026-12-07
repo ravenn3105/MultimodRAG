@@ -1,5 +1,5 @@
-# embeddings.py (REPLACE YOUR EXISTING FILE WITH THIS)
-# Rate-limited version of your embeddings.py
+# embedding_rate_limit.py
+# Cohere calls (embed texts, page images and queries; rerank), batched and rate limited.
 
 import numpy as np
 import io
@@ -77,14 +77,25 @@ def resize_image(pil_image):
         return pil_image.resize((new_width, new_height))
     return pil_image
 
-def base64_from_image(pil_image):
-    """Convert PIL Image to base64 for Cohere"""
-    pil_image = resize_image(pil_image)
-    img_format = pil_image.format if pil_image.format else "PNG"
+def _encode(pil_image, img_format, **options):
     with io.BytesIO() as buffer:
-        pil_image.save(buffer, format=img_format)
-        img_bytes = buffer.getvalue()
-        return f"data:image/{img_format.lower()};base64," + base64.b64encode(img_bytes).decode("utf-8")
+        pil_image.save(buffer, format=img_format, **options)
+        return buffer.getvalue()
+
+
+def base64_from_image(pil_image):
+    """
+    Encode a page image as a data URI for Cohere: PNG or JPEG, whichever is smaller.
+
+    Rendered PDF pages arrive as uncompressed PPM (several MB each), so they are
+    always re-encoded. PNG is smaller for text pages, JPEG for photos; smaller
+    payloads mean more pages per embed call.
+    """
+    pil_image = resize_image(pil_image).convert("RGB")
+    png = _encode(pil_image, "PNG")
+    jpeg = _encode(pil_image, "JPEG", quality=90)
+    img_format, img_bytes = ("png", png) if len(png) <= len(jpeg) else ("jpeg", jpeg)
+    return f"data:image/{img_format};base64," + base64.b64encode(img_bytes).decode("utf-8")
 
 QUOTA_MESSAGE = (
     "Cohere API quota used up: trial keys are limited to 1,000 API calls per month. "
